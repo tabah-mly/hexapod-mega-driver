@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Servo.h>
 #include <math.h>
+#include <string.h>
 
 const int COXA1_SERVO = 30; // servo port definitions
 const int FEMUR1_SERVO = 28;
@@ -52,6 +53,20 @@ const int TIBIA_CAL[6] = {0, -3, -3, -2, -3, -1};
 unsigned long currentTime; // frame timer variables
 unsigned long previousTime;
 
+// Power monitoring hardware.
+// Battery divider: 30k from pack+ to A3, 10k from A3 to pack-/GND.
+// ACS712-30A module: analog OUT -> A15, VCC -> Mega 5V, GND -> common GND.
+const uint8_t BATTERY_VOLTAGE_PIN = A3;
+const uint8_t BATTERY_CURRENT_PIN = A15;
+const float ADC_REFERENCE_VOLTAGE = 5.00f;       // Mega DEFAULT reference (AVcc); calibrate if needed.
+const float VOLTAGE_DIVIDER_TOP_OHMS = 30000.0f;
+const float VOLTAGE_DIVIDER_BOTTOM_OHMS = 10000.0f;
+const float ACS712_SENSITIVITY_V_PER_A = 0.066f; // ACS712-30A: nominal 66 mV/A.
+const uint8_t POWER_ADC_SAMPLES = 16;
+float acs712ZeroAdc = 512.0f;
+float filteredCurrentAmps = 0.0f;
+float batteryVoltageVolts = 0.0f;
+
 // mode and control variables
 int temp;
 int mode = 0;       //? 0 (none), 1 (walking), 2 (translate), 3 (rotate), 4 (one leg lift), 99 (set all to 90 degree)
@@ -59,6 +74,22 @@ int gait = 0;       //? 0 (tripod), 1 (wave), 2 (ripple), 3 (tetrapod)
 int gait_speed = 0; //? 0 (1080/fast), 1 (3240/slow)
 int reset_position = true;
 int capture_offsets = false;
+
+// Web control safety state. The robot starts disarmed and holds its current
+// servo positions until the operator explicitly selects a mode or gait.
+bool robotStopped = true;
+unsigned long lastControlPacketMs = 0;
+const unsigned long CONTROL_TIMEOUT_MS = 500;
+unsigned long lastTelemetryPacketMs = 0;
+char controlLineBuffer[96];
+uint8_t controlLineIndex = 0;
+
+// USB Serial diagnostics: counters are reported once per second.
+unsigned long lastUartDebugMs = 0;
+uint16_t controlFramesRxWindow = 0;
+uint16_t eventFramesRxWindow = 0;
+uint16_t telemetryBundlesTxWindow = 0;
+char lastUartRxLine[96] = "(none)";
 
 float L0, L3; // inverse kinematics variables
 float gamma_femur;
@@ -117,39 +148,12 @@ Servo coxa6_servo;
 Servo femur6_servo;
 Servo tibia6_servo;
 
-const uint8_t DATA_COUNT = 18;
-
-char packetBuffer[64];
-uint8_t packetIndex = 0;
-bool receivingPacket = false;
-
-// ps2
-bool L1 = false;
-bool L2 = false;
-
-bool R1 = false;
-bool R2 = false;
-
-bool SELECT = false;
-bool START = false;
-
-bool UP = false;
-bool RIGHT = false;
-bool DOWN = false;
-bool LEFT = false;
-
-bool TRIANGLE = false;
-bool CIRCLE = false;
-bool CROSS = false;
-bool SQUARE = false;
-
-// these value from joystick, it value from 0 to 255, if joystick at the center(idle) it would have 127 or 128
+// Joystick values are scaled to the Mega's original 0..255 control range.
 int LX = 127;
 int LY = 127;
 int RX = 127;
 int RY = 127;
 
-void process_gamepad();
 void leg_IK(int leg_number, float X, float Y, float Z);
 void tripod_gait();
 void wave_gait();
@@ -166,12 +170,67 @@ void print_servos_position();
 
 // Controller variables are declared below in the existing hexapod code.
 void receiveController();
-void processPacket(char* packet);
+void processControlLine(char* line);
+void clearOffsets();
+void resetGaitPhases();
+void sendRobotTelemetry();
+void printUartDebugSummary();
+float readAdcAverage(uint8_t pin, uint8_t samples);
+void calibrateCurrentSensorZero();
+void updatePowerMeasurements();
+
+float readAdcAverage(uint8_t pin, uint8_t samples) {
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < samples; ++i) {
+    sum += analogRead(pin);
+    delayMicroseconds(50);
+  }
+  return (float)sum / (float)samples;
+}
+
+// Calibrate at startup while the monitored battery/load current is zero.
+// Keep the ACS712 board powered from Mega 5V, but disconnect the servo pack
+// during Mega startup calibration; reconnect it after the board has booted.
+void calibrateCurrentSensorZero() {
+  uint32_t sum = 0;
+  const uint16_t samples = 256;
+  for (uint16_t i = 0; i < samples; ++i) {
+    sum += analogRead(BATTERY_CURRENT_PIN);
+    delay(1);
+  }
+  acs712ZeroAdc = (float)sum / (float)samples;
+}
+
+void updatePowerMeasurements() {
+  const float voltageRaw = readAdcAverage(BATTERY_VOLTAGE_PIN, POWER_ADC_SAMPLES);
+  const float dividerRatio = (VOLTAGE_DIVIDER_TOP_OHMS + VOLTAGE_DIVIDER_BOTTOM_OHMS) /
+                             VOLTAGE_DIVIDER_BOTTOM_OHMS;
+  const float adcPinVoltage = ((float)voltageRaw * ADC_REFERENCE_VOLTAGE) / 1023.0f;
+  batteryVoltageVolts = adcPinVoltage * dividerRatio;
+
+  const float currentRaw = readAdcAverage(BATTERY_CURRENT_PIN, POWER_ADC_SAMPLES);
+  const float currentSensorVoltage = ((float)currentRaw - acs712ZeroAdc) *
+                                     ADC_REFERENCE_VOLTAGE / 1023.0f;
+  float measuredCurrent = fabs(currentSensorVoltage / ACS712_SENSITIVITY_V_PER_A);
+
+  // Suppress the small residual around zero, then low-pass filter the display.
+  if (measuredCurrent < 0.08f) measuredCurrent = 0.0f;
+  filteredCurrentAmps += 0.25f * (measuredCurrent - filteredCurrentAmps);
+}
 
 void setup() {
-  // start serial
+  // Start serial and prepare ADC inputs before attaching servo outputs.
   Serial.begin(115200);
   Serial1.begin(115200);
+  analogReference(DEFAULT);
+  pinMode(BATTERY_VOLTAGE_PIN, INPUT);
+  pinMode(BATTERY_CURRENT_PIN, INPUT);
+  delay(20);
+  calibrateCurrentSensorZero();
+  Serial.println("[MEGA] HEXA CONTROL firmware started");
+  Serial.println("[UART1] 115200 baud | RX1=19 | TX1=18");
+  Serial.print("[POWER] ACS712 zero ADC=");
+  Serial.println(acs712ZeroAdc, 2);
 
   // attach servos
   coxa1_servo.attach(COXA1_SERVO, 610, 2400);
@@ -208,121 +267,60 @@ void loop() {
   if ((currentTime - previousTime) > FRAME_TIME_MS) {
     previousTime = currentTime;
 
-    process_gamepad();
+    // Independent Mega-side failsafe: missing valid control frames freezes the
+    // last servo targets, even if the ESP32 or browser stops responding.
+    if (!robotStopped && lastControlPacketMs != 0 &&
+        (currentTime - lastControlPacketMs) > CONTROL_TIMEOUT_MS) {
+      robotStopped = true;
+      mode = 0;
+      Serial.println("CONTROL TIMEOUT - MOTION HELD");
+    }
 
-    // reset legs to home position when commanded
-    if (reset_position == true) {
-      for (leg_num = 0; leg_num < 6; leg_num++) {
-        current_X[leg_num] = HOME_X[leg_num];
-        current_Y[leg_num] = HOME_Y[leg_num];
-        current_Z[leg_num] = HOME_Z[leg_num];
+    if (!robotStopped) {
+      // Reset all feet to their home coordinates when a new mode is selected.
+      if (reset_position == true) {
+        for (leg_num = 0; leg_num < 6; leg_num++) {
+          current_X[leg_num] = HOME_X[leg_num];
+          current_Y[leg_num] = HOME_Y[leg_num];
+          current_Z[leg_num] = HOME_Z[leg_num];
+        }
+        reset_position = false;
       }
-      reset_position = false;
-    }
 
-    // position legs using IK calculations - unless set all to 90 degrees mode
-    if (mode < 99) {
-      for (leg_num = 0; leg_num < 6; leg_num++) {
-        leg_IK(leg_num, current_X[leg_num] + offset_X[leg_num], current_Y[leg_num] + offset_Y[leg_num], current_Z[leg_num] + offset_Z[leg_num]);
+      // Position legs using IK calculations - except calibration mode.
+      if (mode < 99) {
+        for (leg_num = 0; leg_num < 6; leg_num++) {
+          leg_IK(leg_num,
+                 current_X[leg_num] + offset_X[leg_num],
+                 current_Y[leg_num] + offset_Y[leg_num],
+                 current_Z[leg_num] + offset_Z[leg_num]);
+        }
       }
+
+      // Reset manual-leg first-pass flags when leaving leg-lift mode.
+      if (mode != 4) {
+        leg1_IK_control = true;
+        leg6_IK_control = true;
+      }
+
+      print_debug();
+
+      if (mode == 1) {
+        if (gait == 0) tripod_gait();
+        if (gait == 1) wave_gait();
+        if (gait == 2) ripple_gait();
+        if (gait == 3) tetrapod_gait();
+      }
+      if (mode == 2) translate_control();
+      if (mode == 3) rotate_control();
+      if (mode == 4) one_leg_lift();
+      if (mode == 99) set_all_90();
     }
 
-    // reset leg lift first pass flags if needed
-    if (mode != 4) {
-      leg1_IK_control = true;
-      leg6_IK_control = true;
-    }
-
-    print_debug(); // print debug data
-
-    // process modes (mode 0 is default 'home idle' do-nothing mode)
-    if (mode == 1) // walking mode
-    {
-      if (gait == 0) tripod_gait();   // walk using gait 0
-      if (gait == 1) wave_gait();     // walk using gait 1
-      if (gait == 2) ripple_gait();   // walk using gait 2
-      if (gait == 3) tetrapod_gait(); // walk using gait 3
-    }
-    if (mode == 2) translate_control(); // joystick control x-y-z mode
-    if (mode == 3) rotate_control();    // joystick control y-p-r mode
-    if (mode == 4) one_leg_lift();      // one leg lift mode
-    if (mode == 99) set_all_90();       // set all servos to 90 degrees mode
-
+    // USB debug output remains available. Network telemetry is sent at 10 Hz.
     print_servos_position();
-  }
-}
-
-void process_gamepad() {
-  // stop & select gait 0
-  if (DOWN) {
-    mode = 0;
-    gait = 0;
-    reset_position = true;
-  }
-  // stop & select gait 1
-  if (LEFT) {
-    mode = 0;
-    gait = 1;
-    reset_position = true;
-  }
-  // stop & select gait 2
-  if (UP) {
-    mode = 0;
-    gait = 2;
-    reset_position = true;
-  }
-  // stop & select gait 3
-  if (RIGHT) {
-    mode = 0;
-    gait = 3;
-    reset_position = true;
-  }
-  // select walk mode
-  if (TRIANGLE) {
-    mode = 1;
-    reset_position = true;
-  }
-  // control x-y-z with joysticks mode
-  if (SQUARE) {
-    mode = 2;
-    reset_position = true;
-  }
-  // control y-p-r with joysticks mode
-  if (CIRCLE) {
-    mode = 3;
-    reset_position = true;
-  }
-  // one leg lift mode
-  if (CROSS) {
-    mode = 4;
-    reset_position = true;
-  }
-  // change gait speed
-  if (START) {
-    if (gait_speed == 0) {
-      gait_speed = 1;
-    } else {
-      gait_speed = 0;
-    }
-  }
-  // set all servos to 90 degrees for calibration
-  if (SELECT) {
-    mode = 99;
-  }
-  // capture offsets in translate, rotate, and translate/rotate modes
-  if ((L1) || (R1)) {
-    capture_offsets = true;
-  }
-  if ((L2) || (R2)) {
-    // clear offsets
-    for (leg_num = 0; leg_num < 6; leg_num++) {
-      offset_X[leg_num] = 0;
-      offset_Y[leg_num] = 0;
-      offset_Z[leg_num] = 0;
-    }
-    leg1_IK_control = true; // reset leg lift first pass flags
-    leg6_IK_control = true;
-    step_height_multiplier = 1.0; // reset step height multiplier
+    sendRobotTelemetry();
+    // printUartDebugSummary();
   }
 }
 
@@ -1079,81 +1077,198 @@ void print_debug() {
 
 void receiveController() {
   while (Serial1.available()) {
-    char c = Serial1.read();
+    const char c = (char)Serial1.read();
 
-    if (c == '<') {
-      receivingPacket = true;
-      packetIndex = 0;
+    if (c == '\r') continue;
+
+    if (c == '\n') {
+      controlLineBuffer[controlLineIndex] = '\0';
+      if (controlLineIndex > 0) processControlLine(controlLineBuffer);
+      controlLineIndex = 0;
       continue;
     }
 
-    if (!receivingPacket) {
-      continue;
-    }
-
-    if (c == '>') {
-      packetBuffer[packetIndex] = '\0';
-      receivingPacket = false;
-
-      // Serial.println(packetBuffer);
-      processPacket(packetBuffer);
-      continue;
-    }
-
-    if (packetIndex < sizeof(packetBuffer) - 1) {
-      packetBuffer[packetIndex++] = c;
+    if (controlLineIndex < sizeof(controlLineBuffer) - 1) {
+      controlLineBuffer[controlLineIndex++] = c;
     } else {
-      // Discard an oversized packet.
-      receivingPacket = false;
-      packetIndex = 0;
+      // Discard oversized lines and resynchronize at the next newline.
+      controlLineIndex = 0;
     }
   }
 }
 
-// Process Controller Packet
-void processPacket(char* packet) {
-  int data[DATA_COUNT];
-  uint8_t index = 0;
-
-  char* token = strtok(packet, ";");
-
-  while (token != nullptr && index < DATA_COUNT) {
-    data[index++] = atoi(token);
-    token = strtok(nullptr, ";");
+void resetGaitPhases() {
+  for (int i = 0; i < 6; ++i) {
+    tripod_case[i] = (i % 2 == 0) ? 1 : 2;
+    wave_case[i] = i + 1;
   }
+  ripple_case[0] = 2; ripple_case[1] = 6; ripple_case[2] = 4;
+  ripple_case[3] = 1; ripple_case[4] = 3; ripple_case[5] = 5;
+  tetrapod_case[0] = 1; tetrapod_case[1] = 3; tetrapod_case[2] = 2;
+  tetrapod_case[3] = 1; tetrapod_case[4] = 2; tetrapod_case[5] = 3;
+  tick = 0;
+}
 
-  // Ignore incomplete or malformed packets.
-  if (index != DATA_COUNT || token != nullptr) {
+void clearOffsets() {
+  capture_offsets = false;
+  for (int i = 0; i < 6; ++i) {
+    offset_X[i] = 0.0;
+    offset_Y[i] = 0.0;
+    offset_Z[i] = 0.0;
+  }
+  leg1_IK_control = true;
+  leg6_IK_control = true;
+  step_height_multiplier = 1.0;
+  z_height_left = 0;
+  z_height_right = 0;
+}
+
+// WebSocket control frame forwarded by the ESP32:
+// C,mode,gait,speed,LX,LY,RX,RY
+// Event frame:
+// E,ARM | E,STOP | E,HOME | E,CAPTURE | E,CLEAR
+void processControlLine(char* line) {
+  strncpy(lastUartRxLine, line, sizeof(lastUartRxLine) - 1);
+  lastUartRxLine[sizeof(lastUartRxLine) - 1] = '\0';
+
+  if (strncmp(line, "C,", 2) == 0) {
+    int values[7];
+    uint8_t count = 0;
+    char* token = strtok(line, ",");
+
+    while (token != nullptr && count < 8) {
+      if (count > 0) values[count - 1] = atoi(token);
+      ++count;
+      token = strtok(nullptr, ",");
+    }
+
+    // 8 CSV fields total: command plus seven integer values.
+    if (count != 8 || token != nullptr) return;
+
+    const int requestedMode = values[0];
+    const int requestedGait = values[1];
+    const int requestedSpeed = values[2];
+    const int requestedLX = values[3];
+    const int requestedLY = values[4];
+    const int requestedRX = values[5];
+    const int requestedRY = values[6];
+
+    const bool validMode = (requestedMode == 0 || requestedMode == 1 ||
+                            requestedMode == 2 || requestedMode == 3 ||
+                            requestedMode == 4 || requestedMode == 99);
+    if (!validMode || requestedGait < 0 || requestedGait > 3 ||
+        requestedSpeed < 0 || requestedSpeed > 1 ||
+        requestedLX < -100 || requestedLX > 100 ||
+        requestedLY < -100 || requestedLY > 100 ||
+        requestedRX < -100 || requestedRX > 100 ||
+        requestedRY < -100 || requestedRY > 100) {
+      return;
+    }
+
+    const bool movementSelectionChanged =
+      (requestedMode != mode) || (requestedGait != gait);
+
+    mode = requestedMode;
+    gait = requestedGait;
+    gait_speed = requestedSpeed;
+
+    LX = map(requestedLX, -100, 100, 0, 255);
+    LY = map(requestedLY, -100, 100, 0, 255);
+    RX = map(requestedRX, -100, 100, 0, 255);
+    RY = map(requestedRY, -100, 100, 255, 0);
+
+    if (movementSelectionChanged) {
+      reset_position = true;
+      resetGaitPhases();
+    }
+
+    lastControlPacketMs = millis();
+    ++controlFramesRxWindow;
     return;
   }
 
-  L1 = data[0];
-  L2 = data[1];
-  R1 = data[2];
-  R2 = data[3];
+  if (strncmp(line, "E,", 2) != 0) return;
+  ++eventFramesRxWindow;
+  const char* eventName = line + 2;
 
-  SELECT = data[4];
-  START = data[5];
-  UP = data[6];
-  RIGHT = data[7];
-  DOWN = data[8];
-  LEFT = data[9];
+  if (strcmp(eventName, "STOP") == 0) {
+    // Holds the current servo targets; does not cut servo power.
+    robotStopped = true;
+    mode = 0;
+    LX = LY = RX = RY = 127;
+    Serial.println("REMOTE STOP - MOTION HELD");
+  } else if (strcmp(eventName, "ARM") == 0) {
+    robotStopped = false;
+    lastControlPacketMs = millis();
+    Serial.println("REMOTE CONTROL ARMED");
+  } else if (strcmp(eventName, "HOME") == 0) {
+    clearOffsets();
+    mode = 0;
+    reset_position = true;
+    robotStopped = false;
+    lastControlPacketMs = millis();
+    Serial.println("HOME POSITION REQUESTED");
+  } else if (strcmp(eventName, "CAPTURE") == 0) {
+    capture_offsets = true;
+  } else if (strcmp(eventName, "CLEAR") == 0) {
+    clearOffsets();
+  }
+}
 
-  TRIANGLE = data[10];
-  CIRCLE = data[11];
-  CROSS = data[12];
-  SQUARE = data[13];
+void sendRobotTelemetry() {
+  const unsigned long now = millis();
+  if (now - lastTelemetryPacketMs < 100) return;
+  lastTelemetryPacketMs = now;
 
-  // LX = data[14];
-  // LY = data[15];
-  // RX = data[16];
-  // RY = data[17];
+  // Refresh analog telemetry at the same 10 Hz rate.
+  updatePowerMeasurements();
 
-  LX = map(data[14], -100, 100, 0, 255);
-  LY = map(data[15], -100, 100, 0, 255);
-  RX = map(data[16], -100, 100, 0, 255);
-  RY = map(data[17], -100, 100, 0, 255);
-  
+  // Status frame: T,mode,gait,speed,stopped
+  Serial1.print("T,");
+  Serial1.print(mode); Serial1.print(',');
+  Serial1.print(gait); Serial1.print(',');
+  Serial1.print(gait_speed); Serial1.print(',');
+  Serial1.println(robotStopped ? 1 : 0);
+
+  // Power frame: P,battery_millivolts,current_milliamps
+  const long batteryMillivolts = (long)(batteryVoltageVolts * 1000.0f + 0.5f);
+  const long currentMilliamps = (long)(filteredCurrentAmps * 1000.0f + 0.5f);
+  Serial1.print("P,");
+  Serial1.print(batteryMillivolts);
+  Serial1.print(',');
+  Serial1.println(currentMilliamps);
+
+  // Servo frame: S,18 angle values in leg/joint order.
+  Serial1.print("S");
+  for (int leg = 0; leg < 6; ++leg) {
+    for (int joint = 0; joint < 3; ++joint) {
+      Serial1.print(',');
+      Serial1.print(servos_angles[leg][joint]);
+    }
+  }
+  Serial1.println();
+  ++telemetryBundlesTxWindow;
+}
+
+// Low-volume diagnostics on the Mega USB Serial port.
+// Expected while the browser is connected: RX C ~= 50/s, TX telemetry ~= 10/s.
+void printUartDebugSummary() {
+  const unsigned long now = millis();
+  if (now - lastUartDebugMs < 1000) return;
+  lastUartDebugMs = now;
+
+  Serial.print("[UART1] RX control/s=");
+  Serial.print(controlFramesRxWindow);
+  Serial.print(" events/s=");
+  Serial.print(eventFramesRxWindow);
+  Serial.print(" TX telemetry/s=");
+  Serial.print(telemetryBundlesTxWindow);
+  Serial.print(" | last RX: ");
+  Serial.println(lastUartRxLine);
+
+  controlFramesRxWindow = 0;
+  eventFramesRxWindow = 0;
+  telemetryBundlesTxWindow = 0;
 }
 
 void print_servos_position() {
